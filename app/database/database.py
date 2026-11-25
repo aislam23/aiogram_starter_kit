@@ -318,12 +318,14 @@ class Database:
             return list(result.scalars().all())
 
     async def create_broadcast(
-        self, *, created_by: int, content: str, button_text: Optional[str], button_url: Optional[str], total: int
+        self, *, created_by: int, content: str, button_text: Optional[str], button_url: Optional[str], total: int,
+        message_ids: Optional[List[int]] = None,
     ) -> int:
-        """Создать запись рассылки со статусом running, вернуть её id"""
+        """Создать запись рассылки со статусом running, вернуть её id. message_ids — части альбома"""
         async with self.session_maker() as session:
             row = Broadcast(
-                created_by=created_by, content=content, button_text=button_text, button_url=button_url, total=total
+                created_by=created_by, content=content, message_ids=message_ids,
+                button_text=button_text, button_url=button_url, total=total,
             )
             session.add(row)
             await session.commit()

@@ -4,7 +4,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String, Text
+from sqlalchemy import ARRAY, BigInteger, Boolean, DateTime, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -108,6 +108,8 @@ class Broadcast(Base):
     created_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
     # Message.model_dump_json() исходного сообщения админа: отправляется через send_copy без Telegram
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    # Альбом: id всех его частей в чате исходного сообщения, шлётся через copyMessages. NULL — обычный пост
+    message_ids: Mapped[Optional[list[int]]] = mapped_column(ARRAY(Integer), nullable=True)
     button_text: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     button_url: Mapped[Optional[str]] = mapped_column(String(2048), nullable=True)
     total: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)

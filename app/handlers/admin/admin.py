@@ -27,6 +27,7 @@ from app.services.broadcast import (
 )
 from app.services.liveness import liveness
 from app.states import AdminStates
+from app.utils.media_group import collect_media_group
 
 router = Router()
 
@@ -137,7 +138,8 @@ async def start_broadcast(callback: CallbackQuery, state: FSMContext, is_admin: 
     await callback.message.edit_text(
         "📤 <b>Создание рассылки</b>\n\n"
         "Отправьте сообщение любого типа (текст, фото, видео, документ и т.д.), "
-        "которое хотите разослать всем пользователям бота.\n\n"
+        "которое хотите разослать всем пользователям бота.\n"
+        "Альбом из нескольких фото или видео уйдёт одним постом.\n\n"
         "Для отмены введите /cancel"
     )
 
@@ -151,11 +153,40 @@ async def receive_broadcast_message(message: Message, state: FSMContext, is_admi
         await state.clear()
         return
 
+    # Альбом приходит отдельными сообщениями — собираем их в один пост
+    parts = [message]
+    if message.media_group_id:
+        collected = await collect_media_group(message)
+        if collected is None:
+            return  # эту часть забрал первый вызов по альбому
+        parts = collected
+        if await state.get_state() != AdminStates.broadcast_message:
+            return  # пока собирали, мастер отменили
+
+    is_album = len(parts) > 1
     # Строка JSON, не объект: RedisStorage хранит данные через json.dumps
-    await state.update_data(broadcast_message=message.model_dump_json())
+    await state.update_data(
+        broadcast_message=parts[0].model_dump_json(),
+        broadcast_message_ids=[part.message_id for part in parts] if is_album else None,
+        # Кнопка могла остаться от прошлой незаконченной рассылки
+        button_text=None,
+        button_url=None,
+    )
 
     # Получаем количество пользователей для рассылки
     users_count = await db.get_alive_users_count()
+
+    if is_album:
+        await message.answer(
+            f"✅ <b>Альбом получен!</b> Файлов: <b>{len(parts)}</b>, уйдут одним постом.\n"
+            f"Кнопку к альбому Telegram прикрепить не даёт. "
+            f"Не удаляйте альбом из этого чата, пока рассылка не закончится.\n\n"
+            f"📤 <b>Подтверждение рассылки</b>\n\n"
+            f"👥 Получателей: <b>{users_count}</b>\n\n"
+            f"Отправить рассылку?",
+            reply_markup=AdminKeyboards.broadcast_confirm(users_count)
+        )
+        return
 
     await message.answer(
         f"✅ <b>Сообщение получено!</b>\n\n"
@@ -168,6 +199,11 @@ async def receive_broadcast_message(message: Message, state: FSMContext, is_admi
 @router.callback_query(F.data == "broadcast_add_button", StateFilter(AdminStates.broadcast_message))
 async def add_button_to_broadcast(callback: CallbackQuery, state: FSMContext):
     """Добавление кнопки к рассылке"""
+    if (await state.get_data()).get("broadcast_message_ids"):
+        # Нажали под прежним сообщением, а потом прислали альбом
+        await callback.answer("Кнопку к альбому Telegram прикрепить не даёт", show_alert=True)
+        return
+
     await state.set_state(AdminStates.broadcast_button)
 
     await callback.message.edit_text(
@@ -282,7 +318,7 @@ async def confirm_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot
     await state.clear()
 
     broadcast_id = await db.create_broadcast(
-        created_by=callback.from_user.id, content=content,
+        created_by=callback.from_user.id, content=content, message_ids=data.get("broadcast_message_ids"),
         button_text=data.get("button_text"), button_url=data.get("button_url"),
         total=await db.get_alive_users_count(),
     )

@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import UTC, datetime
 from typing import Any, AsyncGenerator, Callable, List, Optional
@@ -25,6 +26,7 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.methods import (
     AnswerCallbackQuery,
+    CopyMessages,
     EditMessageReplyMarkup,
     EditMessageText,
     GetMe,
@@ -41,6 +43,8 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
     MessageEntity,
+    MessageId,
+    PhotoSize,
     TelegramObject,
     Update,
     User,
@@ -140,6 +144,11 @@ class FakeSession(BaseSession):
                 caption_entities=custom_emoji_entities(method.caption) if self.premium_entities else None,
                 reply_markup=method.reply_markup if isinstance(method.reply_markup, InlineKeyboardMarkup) else None,
             )
+        if isinstance(method, CopyMessages):
+            # Как Telegram: по одному MessageId на каждую скопированную часть
+            first = self._message_id + 1
+            self._message_id += len(method.message_ids)
+            return [MessageId(message_id=i) for i in range(first, self._message_id + 1)]
         if isinstance(method, AnswerCallbackQuery):
             return True
         return True
@@ -233,6 +242,32 @@ class BotHarness:
             ),
         )
         await self.dp.feed_update(self.bot, update)
+        return [c for c in self.calls[before:] if isinstance(c, (SendMessage, EditMessageText))]
+
+    async def send_album(
+        self, parts: int = 2, caption: Optional[str] = "Подпись", user: Optional[User] = None,
+        media_group_id: str = "album-1",
+    ) -> List[TelegramMethod[Any]]:
+        """Пользователь отправил альбом: каждая часть — отдельный апдейт, как в Telegram, все обрабатываются
+        параллельно. Подпись — у первой части. Возвращает ответы бота на весь альбом."""
+        user = user or make_user()
+        before = len(self.calls)
+        updates = []
+        for i in range(parts):
+            update_id, message_id = self._next_ids()
+            updates.append(Update(
+                update_id=update_id,
+                message=Message(
+                    message_id=message_id,
+                    date=datetime.now(UTC),
+                    chat=Chat(id=user.id, type="private", first_name=user.first_name),
+                    from_user=user,
+                    media_group_id=media_group_id,
+                    photo=[PhotoSize(file_id=f"f{i}", file_unique_id=f"u{i}", width=1, height=1)],
+                    caption=caption if i == 0 else None,
+                ),
+            ))
+        await asyncio.gather(*(self.dp.feed_update(self.bot, update) for update in updates))
         return [c for c in self.calls[before:] if isinstance(c, (SendMessage, EditMessageText))]
 
     async def send_callback(

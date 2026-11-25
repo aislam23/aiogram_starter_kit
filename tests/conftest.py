@@ -107,9 +107,10 @@ class FakeDb:
         ids = sorted(u.id for u in self.users.values() if u.is_active and not u.bot_blocked and u.id > after_id)
         return ids[:limit]
 
-    async def create_broadcast(self, *, created_by, content, button_text, button_url, total) -> int:
+    async def create_broadcast(self, *, created_by, content, button_text, button_url, total,
+                               message_ids=None) -> int:
         row = Broadcast(id=len(self.broadcasts) + 1, status="running", created_by=created_by, content=content,
-                        button_text=button_text, button_url=button_url, total=total, last_user_id=0,
+                        message_ids=message_ids, button_text=button_text, button_url=button_url, total=total, last_user_id=0,
                         sent=0, failed=0, blocked=0, created_at=datetime.now(UTC), finished_at=None)
         self.broadcasts[row.id] = row
         return row.id

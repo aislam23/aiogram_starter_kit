@@ -13,6 +13,11 @@ Telegram допускает ~30 сообщений/с суммарно по вс
 Текст/подпись подменяются на html_text без entities: CustomEmojiMiddleware не трогает текст
 с явными entities, а так эмодзи становятся иконками и форматирование сохраняется.
 
+Альбом — исключение: в строке лежат id всех его частей (message_ids), отправка через copyMessages —
+группировка и подпись сохраняются. Кнопку к альбому Telegram прикрепить не даёт, иконки в подпись не
+подставляются, а исходные сообщения должны оставаться в чате админа до конца рассылки. Части,
+которые не удалось скопировать, Telegram пропускает без ошибки — неполный альбом считаем «failed».
+
 ProgressReporter — общий для долгих операций (рассылка, проверка живых) троттлинг правок прогресса.
 """
 import asyncio
@@ -24,7 +29,7 @@ from typing import Any, Awaitable, Callable, Literal, Optional
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.methods import SendMessage, TelegramMethod
+from aiogram.methods import CopyMessages, SendMessage, TelegramMethod
 from aiogram.types import InlineKeyboardMarkup, Message
 from loguru import logger
 
@@ -157,12 +162,18 @@ class BroadcastProgress:
 ProgressCallback = Callable[[BroadcastProgress], Awaitable[None]]
 
 
-def build_send_method(message: Message, chat_id: int, keyboard: Optional[InlineKeyboardMarkup]) -> TelegramMethod:
+def build_send_method(
+    message: Message, chat_id: int, keyboard: Optional[InlineKeyboardMarkup], album_ids: Optional[list[int]] = None
+) -> TelegramMethod:
     """Send* по типу сообщения. Текст/подпись — как HTML без entities, чтобы сработали иконки.
+
+    album_ids — части альбома: он копируется целиком (message даёт исходный чат, клавиатуры у copyMessages нет).
 
     TypeError от send_copy (тип не поддерживается) не ловим: он одинаков для всех получателей
     и должен уронить рассылку целиком, а не дать 150 000 «failed».
     """
+    if album_ids:
+        return CopyMessages(chat_id=chat_id, from_chat_id=message.chat.id, message_ids=album_ids)
     method = message.send_copy(chat_id=chat_id, reply_markup=keyboard)
     if isinstance(method, SendMessage):
         return method.model_copy(update={"text": message.html_text, "entities": None, "parse_mode": "HTML"})
@@ -282,7 +293,9 @@ class BroadcastService:
             raise RuntimeError(f"Рассылка #{broadcast_id} не найдена или уже завершена")
         progress = BroadcastProgress(broadcast_id, total=row.total, sent=row.sent, failed=row.failed, blocked=row.blocked)
         self.progress = progress
-        delay = 1 / max(settings.broadcast_rate_limit_rps, 1)
+        # Лимит Telegram считает сообщения: альбом из трёх частей — это три отправки
+        messages_per_user = len(row.message_ids) if row.message_ids else 1
+        delay = messages_per_user / max(settings.broadcast_rate_limit_rps, 1)
         next_at = time.monotonic()
         after_id = row.last_user_id
         last_report = 0.0  # первый прогресс-колбэк — сразу
@@ -302,11 +315,11 @@ class BroadcastService:
                     break
                 for uid in ids:
                     # Темп задаём до запроса: сеть может отвечать сколь угодно долго,
-                    # но частота запросов остаётся ≈ broadcast_rate_limit_rps
+                    # но частота сообщений остаётся ≈ broadcast_rate_limit_rps
                     await asyncio.sleep(max(0.0, next_at - time.monotonic()))
                     next_at = max(next_at, time.monotonic()) + delay
 
-                    verdict = await self._send(uid, message, keyboard)
+                    verdict = await self._send(uid, message, keyboard, row.message_ids)
                     progress.count(verdict)
                     after_id = uid
                     since_checkpoint += 1
@@ -386,12 +399,19 @@ class BroadcastService:
             return ""
         return f" kinds={dict(self._error_kinds.most_common(5))}"
 
-    async def _send(self, user_id: int, message: Message, keyboard: Optional[InlineKeyboardMarkup]) -> Verdict:
+    async def _send(
+        self, user_id: int, message: Message, keyboard: Optional[InlineKeyboardMarkup],
+        album_ids: Optional[list[int]] = None,
+    ) -> Verdict:
         """Одному получателю: 'sent' | 'blocked' | 'failed'. На 429 ждём весь retry_after."""
-        method = build_send_method(message, user_id, keyboard)
+        method = build_send_method(message, user_id, keyboard, album_ids)
         for _ in range(MAX_RETRIES):
             try:
-                await self.bot(method)
+                result = await self.bot(method)
+                if album_ids and len(result) != len(album_ids):
+                    self._note_failure(f"AlbumIncomplete:{len(result)}/{len(album_ids)}")
+                    logger.debug(f"📤 broadcast: альбом ушёл {user_id} не целиком: {len(result)} из {len(album_ids)}")
+                    return "failed"
                 return "sent"
             except TelegramRetryAfter as e:
                 logger.warning(f"📤 broadcast: флуд-лимит Telegram, ждём {e.retry_after} с")

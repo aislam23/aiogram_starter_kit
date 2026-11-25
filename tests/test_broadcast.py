@@ -13,8 +13,15 @@ from unittest.mock import patch
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage, SendPhoto, SendSticker
-from aiogram.types import Chat, Message, MessageEntity, PhotoSize, Sticker, User
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    CopyMessages,
+    EditMessageText,
+    SendMessage,
+    SendPhoto,
+    SendSticker,
+)
+from aiogram.types import Chat, Message, MessageEntity, MessageId, PhotoSize, Sticker, User
 
 from app.handlers.admin import admin as admin_handlers
 from app.keyboards import AdminKeyboards
@@ -29,6 +36,7 @@ from app.services.broadcast import (
     format_broadcast_result,
 )
 from app.services.liveness import LivenessProgress, liveness
+from app.utils import media_group
 from tests.harness import callbacks_of
 
 broadcast_module = importlib.import_module("app.services.broadcast")
@@ -75,15 +83,19 @@ def sticker_message() -> Message:
 class FakeBot:
     """Записывает отправленные методы; по сценарию бросает исключения на заданных chat_id."""
 
-    def __init__(self, fail: dict[int, list[Exception]] | None = None) -> None:
+    def __init__(self, fail: dict[int, list[Exception]] | None = None, copied: int | None = None) -> None:
         self.methods: list = []
         self.fail = fail or {}  # chat_id -> очередь исключений, по одному на попытку
+        self.copied = copied    # сколько частей альбома «скопировал» Telegram; None — все
 
     async def __call__(self, method):
         self.methods.append(method)
         queue = self.fail.get(method.chat_id)
         if queue:
             raise queue.pop(0)
+        if isinstance(method, CopyMessages):
+            copied = len(method.message_ids) if self.copied is None else self.copied
+            return [MessageId(message_id=i) for i in range(copied)]
         return None
 
     @property
@@ -329,6 +341,7 @@ async def _new_broadcast(fake_db, message: Message | None = None, total: int | N
     return await fake_db.create_broadcast(
         created_by=777, content=message.model_dump_json(), button_text=button.get("button_text"),
         button_url=button.get("button_url"), total=len(fake_db.users) if total is None else total,
+        message_ids=button.get("message_ids"),
     )
 
 
@@ -919,3 +932,223 @@ async def test_broadcast_text_gets_custom_emoji_icons(harness, admin, fake_db, f
     assert "<tg-emoji" in delivered.text and "Новости" in delivered.text
     assert delivered.parse_mode == "HTML"
     assert fake_db.broadcasts[1].status == "done"
+
+
+# --- альбом: отправка одним постом через copyMessages -------------------------
+# 25.11.2026: пост из двух видео с подписью принимался как два сообщения, второе затирало первое
+
+
+async def test_run_copies_album_as_one_post(fake_db, sleeps):
+    for uid in (1, 2):
+        await fake_db.add_user(uid)
+    bot = FakeBot()
+    bid = await _new_broadcast(fake_db, photo_message(), message_ids=[10, 11])
+
+    result = await _service(bot).run(bid)
+
+    assert all(isinstance(m, CopyMessages) for m in bot.methods)
+    # исходный чат — из сохранённого сообщения админа
+    assert [(m.chat_id, m.from_chat_id, m.message_ids) for m in bot.methods] == [(1, 777, [10, 11]), (2, 777, [10, 11])]
+    assert (result.status, result.sent) == ("done", 2)
+
+
+async def test_run_paces_album_by_number_of_parts(fake_db, sleeps, monkeypatch):
+    """Лимит Telegram считает сообщения: альбом из трёх частей — это три отправки."""
+    for uid in range(1, 6):
+        await fake_db.add_user(uid)
+    monkeypatch.setattr(broadcast_module.settings, "broadcast_rate_limit_rps", 10)
+    bid = await _new_broadcast(fake_db, photo_message(), message_ids=[10, 11, 12])
+
+    await _service(FakeBot()).run(bid)
+
+    gaps = [b - a for a, b in zip(sleeps, sleeps[1:], strict=False)]
+    assert len(gaps) == 4 and all(abs(gap - 0.3) < 0.02 for gap in gaps), sleeps
+
+
+async def test_run_resumes_album_from_cursor(fake_db, sleeps):
+    for uid in (1, 2, 3):
+        await fake_db.add_user(uid)
+    bid = await _new_broadcast(fake_db, photo_message(), message_ids=[10, 11])
+    await fake_db.update_broadcast(bid, last_user_id=2, sent=2, failed=0, blocked=0)
+    bot = FakeBot()
+
+    await _service(bot).run(bid)
+
+    assert [(m.chat_id, m.message_ids) for m in bot.methods] == [(3, [10, 11])]
+
+
+async def test_partially_copied_album_is_not_success(fake_db, sleeps):
+    """copyMessages молча пропускает части, которые не смог скопировать."""
+    await fake_db.add_user(1)
+    bid = await _new_broadcast(fake_db, photo_message(), message_ids=[10, 11])
+    service = _service(FakeBot(copied=1))
+
+    result = await service.run(bid)
+
+    assert (result.sent, result.failed) == (0, 1)
+    assert list(service._error_kinds) == ["AlbumIncomplete:1/2"]
+
+
+async def test_run_aborts_when_album_is_incomplete_for_everyone(fake_db, sleeps):
+    """Админ удалил часть исходного альбома: стоп по серии, а не 150 000 огрызков."""
+    for uid in range(1, 31):
+        await fake_db.add_user(uid)
+    bot = FakeBot(copied=1)
+    bid = await _new_broadcast(fake_db, photo_message(), message_ids=[10, 11])
+
+    with pytest.raises(RuntimeError):
+        await _service(bot).run(bid)
+
+    assert len(bot.chat_ids) == MAX_CONSECUTIVE_FAILURES
+    assert fake_db.broadcasts[bid].status == "failed"
+
+
+async def test_album_waits_out_flood_and_marks_blocked(fake_db, sleeps):
+    for uid in (1, 2):
+        await fake_db.add_user(uid)
+    bot = FakeBot({1: [retry_after(7)], 2: [forbidden()]})
+    bid = await _new_broadcast(fake_db, photo_message(), message_ids=[10, 11])
+
+    result = await _service(bot).run(bid)
+
+    assert 7 in sleeps and bot.chat_ids == [1, 1, 2]
+    assert (result.sent, result.blocked) == (1, 1)
+    assert fake_db.users[2].bot_blocked is True
+
+
+# --- альбом: мастер в админке ---------------------------------------------------
+
+
+@pytest.fixture
+def short_album_wait(monkeypatch) -> None:
+    monkeypatch.setattr(media_group, "ALBUM_WAIT_SECONDS", 0.02)
+
+
+def _alerts(harness) -> list[str]:
+    return [c.text for c in harness.calls if isinstance(c, AnswerCallbackQuery) and c.show_alert]
+
+
+async def test_album_is_accepted_as_one_post_without_button(harness, admin, short_album_wait):
+    await harness.send_callback("admin_broadcast", admin)
+
+    replies = await harness.send_album(parts=3, caption="Общая подпись", user=admin)
+
+    assert len(replies) == 1  # один ответ, а не три «Сообщение получено»
+    # кнопку к альбому Telegram не прикрепит — сразу подтверждение
+    assert callbacks_of(replies[0]) == ["broadcast_confirm_yes", "broadcast_confirm_no"]
+    data = await harness.data_of(admin)
+    first = Message.model_validate_json(data["broadcast_message"])
+    assert data["broadcast_message_ids"] == [first.message_id, first.message_id + 1, first.message_id + 2]
+    assert first.caption == "Общая подпись"
+
+
+async def test_album_broadcast_end_to_end(harness, admin, fake_db, fresh_broadcast, short_album_wait, monkeypatch):
+    await fake_db.add_user(1)
+    await fake_db.add_user(2)
+    await harness.send_callback("admin_broadcast", admin)
+    await harness.send_album(parts=2, user=admin)
+    message_ids = (await harness.data_of(admin))["broadcast_message_ids"]
+    monkeypatch.setattr(broadcast_module.settings, "broadcast_rate_limit_rps", 1000)
+
+    await harness.send_callback("broadcast_confirm_yes", admin)
+    await fresh_broadcast.wait(timeout=1)
+    await _drain_handler_watchers()
+
+    row = fake_db.broadcasts[1]
+    assert (row.message_ids, row.status, row.sent) == (message_ids, "done", len(fake_db.users))
+    copied = [c for c in harness.calls if isinstance(c, CopyMessages) and c.chat_id in (1, 2)]
+    assert [(c.chat_id, c.from_chat_id, c.message_ids) for c in copied] == [
+        (1, admin.id, message_ids), (2, admin.id, message_ids),
+    ]
+
+
+async def test_button_is_refused_for_album(harness, admin, short_album_wait):
+    """«Добавить кнопку» под прежним сообщением, а следом прислали альбом."""
+    await harness.send_callback("admin_broadcast", admin)
+    await harness.send_message("Сначала текст", admin)
+    await harness.send_album(user=admin)
+    state = await harness.state_of(admin)
+
+    await harness.send_callback("broadcast_add_button", admin)
+
+    assert await harness.state_of(admin) == state
+    assert len(_alerts(harness)) == 1 and "альбом" in _alerts(harness)[0]
+
+
+async def test_single_message_replaces_album(harness, admin, short_album_wait):
+    await harness.send_callback("admin_broadcast", admin)
+    await harness.send_album(user=admin)
+
+    replies = await harness.send_message("Лучше текстом", admin)
+
+    assert "broadcast_add_button" in callbacks_of(replies[0])
+    data = await harness.data_of(admin)
+    assert not data["broadcast_message_ids"]
+    assert Message.model_validate_json(data["broadcast_message"]).text == "Лучше текстом"
+
+
+async def test_new_content_drops_button_of_unfinished_broadcast(
+    harness, admin, fake_db, fresh_broadcast, short_album_wait, monkeypatch
+):
+    await _arm_confirm_state(harness, admin)
+    await harness.send_callback("broadcast_add_button", admin)
+    await harness.send_message("Сайт | https://example.com", admin)
+    await harness.send_callback("admin_broadcast", admin)  # передумал, начал заново
+    await harness.send_album(user=admin)
+    monkeypatch.setattr(broadcast_module.settings, "broadcast_rate_limit_rps", 1000)
+
+    await harness.send_callback("broadcast_confirm_yes", admin)
+    await fresh_broadcast.wait(timeout=1)
+    await _drain_handler_watchers()
+
+    row = fake_db.broadcasts[1]
+    assert (row.button_text, row.button_url) == (None, None)
+
+
+async def test_lone_part_of_media_group_is_ordinary_message(harness, admin, short_album_wait):
+    """Из альбома дошла одна часть (остальные удалены) — обычный пост, кнопка доступна."""
+    await harness.send_callback("admin_broadcast", admin)
+
+    replies = await harness.send_album(parts=1, user=admin)
+
+    assert "broadcast_add_button" in callbacks_of(replies[0])
+    assert not (await harness.data_of(admin))["broadcast_message_ids"]
+
+
+# --- /cancel: отменяет мастер, а не становится контентом ---------------------------
+
+
+async def test_cancel_is_not_taken_as_broadcast_content(harness, admin):
+    await harness.send_callback("admin_broadcast", admin)
+
+    replies = await harness.send_message("/cancel", admin)
+
+    assert "отменена" in replies[0].text
+    assert await harness.state_of(admin) is None
+    assert await harness.data_of(admin) == {}
+
+
+async def test_cancel_is_not_taken_as_button(harness, admin):
+    await _arm_confirm_state(harness, admin)
+    await harness.send_callback("broadcast_add_button", admin)
+
+    replies = await harness.send_message("/cancel", admin)
+
+    assert "отменена" in replies[0].text
+    assert await harness.state_of(admin) is None
+    assert await harness.data_of(admin) == {}
+
+
+async def test_cancel_while_album_is_collected(harness, admin, monkeypatch):
+    """Пока ждём тишину, мастер отменили — собранный альбом не должен его воскресить."""
+    monkeypatch.setattr(media_group, "ALBUM_WAIT_SECONDS", 0.05)
+    await harness.send_callback("admin_broadcast", admin)
+    album = asyncio.create_task(harness.send_album(user=admin))
+    await _real_sleep(0.01)
+
+    await harness.send_message("/cancel", admin)
+    harness.clear()
+    await album
+
+    assert harness.sent == []
+    assert await harness.data_of(admin) == {}

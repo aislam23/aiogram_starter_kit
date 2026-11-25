@@ -1016,6 +1016,56 @@ async def test_album_waits_out_flood_and_marks_blocked(fake_db, sleeps):
     assert fake_db.users[2].bot_blocked is True
 
 
+
+def album_error(code: str) -> TelegramBadRequest:
+    """Как отвечает copyMessages: причина зашита в текст 400 (живая рассылка 25.11.2026)"""
+    return bad_request(f'failed to send message #1 with the error message "{code}"')
+
+
+@pytest.mark.parametrize("code", ["USER_IS_BLOCKED", "INPUT_USER_DEACTIVATED"])
+async def test_album_blocked_users_do_not_abort_broadcast(fake_db, sleeps, code):
+    """О блокировке copyMessages сообщает кодом 400, а не 403: это получатели, а не сломанный контент."""
+    n = MAX_CONSECUTIVE_FAILURES + 5
+    for uid in range(1, n + 1):
+        await fake_db.add_user(uid)
+    bot = FakeBot({uid: [album_error(code)] for uid in range(1, n)})  # дошло только до последнего
+    bid = await _new_broadcast(fake_db, photo_message(), message_ids=[10, 11])
+
+    result = await _service(bot).run(bid)
+
+    assert (result.status, result.sent, result.blocked, result.failed) == ("done", 1, n - 1, 0)
+    assert [u.id for u in fake_db.users.values() if not u.bot_blocked] == [n]
+
+
+async def test_album_other_copy_error_still_aborts(fake_db, sleeps):
+    """Прочие ошибки copyMessages — по-прежнему контент: стоп по серии, никого не помечаем."""
+    for uid in range(1, 31):
+        await fake_db.add_user(uid)
+    bot = FakeBot({uid: [album_error("MEDIA_EMPTY")] for uid in range(1, 31)})
+    bid = await _new_broadcast(fake_db, photo_message(), message_ids=[10, 11])
+
+    with pytest.raises(RuntimeError):
+        await _service(bot).run(bid)
+
+    assert len(bot.chat_ids) == MAX_CONSECUTIVE_FAILURES
+    assert not any(u.bot_blocked for u in fake_db.users.values())
+
+
+async def test_album_errors_differ_by_code(fake_db, sleeps):
+    """Код причины стоит в конце длинного текста: его нельзя обрезать, иначе разные ошибки выглядят одинаковыми."""
+    for uid in range(1, 31):
+        await fake_db.add_user(uid)
+    codes = ("MEDIA_EMPTY", "PEER_ID_INVALID")
+    bot = FakeBot({uid: [album_error(codes[uid % 2])] for uid in range(1, 31)})
+    bid = await _new_broadcast(fake_db, photo_message(), message_ids=[10, 11])
+    service = _service(bot)
+
+    result = await service.run(bid)
+
+    assert (result.status, result.failed) == ("done", 30)
+    assert len(service._error_kinds) == 2 and all(any(c in k for c in codes) for k in service._error_kinds)
+
+
 # --- альбом: мастер в админке ---------------------------------------------------
 
 

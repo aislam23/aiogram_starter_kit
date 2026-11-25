@@ -46,6 +46,11 @@ MAX_RETRIES = 3             # попыток отправки одному по�
 # Столько одинаковых «failed» подряд — проблема в контенте (битый file_id, слишком длинный текст), а не в
 # получателях: без стопа 150 000 × failed ≈ 2 ч впустую, и админ узнаёт об этом только из итога
 MAX_CONSECUTIVE_FAILURES = 20
+# Сколько символов текста 400 различают вид ошибки: у copyMessages код причины стоит после 62-го символа
+ERROR_KIND_LENGTH = 120
+# Тексты 400, означающие «получатель недоступен» (в нижнем регистре). Обычно о блокировке сообщает 403, но
+# copyMessages отвечает 400: failed to send message #1 with the error message "USER_IS_BLOCKED"
+UNREACHABLE_ERRORS = ("chat not found", "user is deactivated", "user_is_blocked", "input_user_deactivated")
 
 Verdict = Literal["sent", "blocked", "failed"]
 
@@ -421,10 +426,10 @@ class BroadcastService:
                 return "blocked"
             except TelegramBadRequest as e:
                 text = str(e).lower()
-                if "chat not found" in text or "user is deactivated" in text:
+                if any(error in text for error in UNREACHABLE_ERRORS):
                     await self._mark_blocked(user_id)
                     return "blocked"
-                self._note_failure(f"BadRequest:{e.message[:60]}")
+                self._note_failure(f"BadRequest:{e.message[:ERROR_KIND_LENGTH]}")
                 logger.debug(f"📤 broadcast: ошибка отправки {user_id}: {e}")
                 return "failed"
             except Exception as e:

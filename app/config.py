@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     
     # Environment
     env: str = Field("development", alias="ENV")
+
+    # Таймзона пользователя — для границ недели/месяца в статистике
+    timezone: str = Field("Europe/Moscow", alias="TIMEZONE")
     
     # Logging
     log_level: str = Field("INFO", alias="LOG_LEVEL")

@@ -12,6 +12,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.redis import RedisStorage
+from aiogram.types import BotCommand
 
 from app.config import settings
 from app.handlers import setup_routers
@@ -92,6 +93,15 @@ async def on_startup(bot: Bot) -> None:
         logger.error(f"❌ Failed to initialize database: {e}")
         sys.exit(1)
     
+    # Команды в меню Telegram
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="stats", description="Статистика за месяц"),
+        BotCommand(command="menu", description="Меню"),
+        BotCommand(command="cancel", description="Отменить ввод"),
+        BotCommand(command="help", description="Справка"),
+    ])
+
     bot_info = await bot.get_me()
     logger.info(f"🚀 Bot @{bot_info.username} started successfully!")
     logger.info(f"🏠 Environment: {settings.env}")

@@ -2,8 +2,9 @@
 Модели базы данных
 """
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional
-from sqlalchemy import BigInteger, DateTime, String, Boolean, Integer, Text
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Numeric, String, Boolean, Integer, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -28,6 +29,27 @@ class User(Base):
     
     def __repr__(self) -> str:
         return f"<User(id={self.id}, username={self.username})>"
+
+
+class Transaction(Base):
+    """Финансовая операция пользователя (доход или расход)"""
+
+    __tablename__ = "transactions"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    type: Mapped[str] = mapped_column(String(10), nullable=False)  # 'income' | 'expense'
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False, default="Прочее")
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+    def __repr__(self) -> str:
+        return f"<Transaction(id={self.id}, user_id={self.user_id}, {self.type} {self.amount})>"
 
 
 class BotStats(Base):

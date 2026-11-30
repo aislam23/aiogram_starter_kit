@@ -2,13 +2,14 @@
 Класс для работы с базой данных
 """
 from datetime import datetime
-from typing import Optional, List
+from decimal import Decimal
+from typing import Optional, List, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy import select, func, update
+from sqlalchemy import select, func, update, delete
 from loguru import logger
 
 from app.config import settings
-from .models import Base, User, BotStats, MigrationHistory
+from .models import Base, User, BotStats, MigrationHistory, Transaction
 from .migrations import MigrationManager
 
 
@@ -144,6 +145,83 @@ class Database:
             result = await session.execute(select(BotStats).order_by(BotStats.id.desc()).limit(1))
             return result.scalar_one_or_none()
     
+    # ─── Финансовые операции ────────────────────────────────────────────
+
+    async def add_transaction(self, user_id: int, tx_type: str, amount: Decimal,
+                              category: str, description: Optional[str] = None) -> Transaction:
+        """Добавление финансовой операции"""
+        async with self.session_maker() as session:
+            transaction = Transaction(
+                user_id=user_id,
+                type=tx_type,
+                amount=amount,
+                category=category,
+                description=description,
+            )
+            session.add(transaction)
+            await session.commit()
+            await session.refresh(transaction)
+            return transaction
+
+    async def delete_transaction(self, transaction_id: int, user_id: int) -> bool:
+        """Удаление операции (только своей); True — если запись была удалена"""
+        async with self.session_maker() as session:
+            result = await session.execute(
+                delete(Transaction).where(
+                    Transaction.id == transaction_id,
+                    Transaction.user_id == user_id,
+                )
+            )
+            await session.commit()
+            return result.rowcount > 0
+
+    async def get_last_transactions(self, user_id: int, limit: int = 10) -> List[Transaction]:
+        """Последние операции пользователя"""
+        async with self.session_maker() as session:
+            result = await session.execute(
+                select(Transaction)
+                .where(Transaction.user_id == user_id)
+                .order_by(Transaction.created_at.desc(), Transaction.id.desc())
+                .limit(limit)
+            )
+            return result.scalars().all()
+
+    async def get_period_stats(self, user_id: int,
+                               start: datetime) -> List[Tuple[str, str, Decimal, int]]:
+        """
+        Агрегаты операций с момента `start` (aware UTC):
+        список кортежей (type, category, сумма, количество)
+        """
+        async with self.session_maker() as session:
+            result = await session.execute(
+                select(
+                    Transaction.type,
+                    Transaction.category,
+                    func.sum(Transaction.amount),
+                    func.count(),
+                )
+                .where(
+                    Transaction.user_id == user_id,
+                    Transaction.created_at >= start,
+                )
+                .group_by(Transaction.type, Transaction.category)
+            )
+            return [tuple(row) for row in result.all()]
+
+    async def get_period_total(self, user_id: int, tx_type: str,
+                               start: datetime) -> Decimal:
+        """Сумма операций одного типа с момента `start` (aware UTC)"""
+        async with self.session_maker() as session:
+            result = await session.execute(
+                select(func.coalesce(func.sum(Transaction.amount), 0))
+                .where(
+                    Transaction.user_id == user_id,
+                    Transaction.type == tx_type,
+                    Transaction.created_at >= start,
+                )
+            )
+            return Decimal(result.scalar())
+
     async def get_migration_history(self) -> List[MigrationHistory]:
         """Получение истории миграций"""
         async with self.session_maker() as session:
